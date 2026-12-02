@@ -294,32 +294,42 @@ class TransportValidation(unittest.TestCase):
     def test_prompt_mode_preserves_client_system_instructions(self):
         body = dict(self.body, messages=[
             {'role': 'system', 'content': 'PRIVATE_SYSTEM'},
+            {'role': 'developer', 'content': [{'type': 'text', 'text': 'PRIVATE_DEVELOPER'}]},
             {'role': 'user', 'content': 'do it'}])
         with patch.object(bridge, 'upstream', return_value=[
                 {'type': 'text-delta', 'delta': json.dumps({'content': 'ok', 'tool_calls': []})}]) as request:
             bridge.completion(body)
         payload = request.call_args.args[0]
         self.assertIn('PRIVATE_SYSTEM', payload['systemPrompt'])
-        self.assertIn('unattended', payload['systemPrompt'])
+        self.assertIn('PRIVATE_DEVELOPER', payload['systemPrompt'])
+        self.assertIn('including any approval requirements', payload['systemPrompt'])
         self.assertGreater(bridge.input_breakdown(body, 'prompt')['client_instructions'], 0)
 
-    def test_client_instructions_are_preserved_and_budgeted(self):
-        text, omitted = bridge.client_instructions({'messages': [
+    def test_oversized_client_instructions_are_rejected_before_upstream(self):
+        body = dict(self.body, messages=[
             {'role': 'system', 'content': 'Keep these rules.'},
-            {'role': 'user', 'content': 'do it'}]})
-        self.assertEqual(text, 'Keep these rules.')
-        self.assertEqual(omitted, 0)
-        long = 'x' * (bridge.MAX_INSTRUCTIONS_CHARS + 10000)
-        trimmed, cut = bridge.client_instructions({'messages': [{'role': 'system', 'content': long}]})
-        self.assertGreater(cut, 0)
-        self.assertLess(len(trimmed), len(long))
-        self.assertIn('client instructions omitted', trimmed)
-        self.assertTrue(trimmed.endswith('x'))
+            {'role': 'user', 'content': 'do it'}])
+        with patch.object(bridge, 'MAX_INSTRUCTIONS_CHARS', 10), patch.object(bridge, 'upstream') as upstream:
+            with self.assertRaisesRegex(bridge.PromptTooLarge, 'over UVA_MAX_INSTRUCTIONS_CHARS'):
+                bridge.completion(body)
+        upstream.assert_not_called()
 
     def test_prompt_over_the_window_fails_with_a_clear_error(self):
         body = dict(self.body, messages=[{'role': 'user', 'content': 'x' * 100000}])
-        with self.assertRaisesRegex(ValueError, 'over the UvA model window'):
-            bridge.completion(body)
+        for request in (body, dict(body, tools=[])):
+            with patch.object(bridge, 'upstream') as upstream:
+                with self.assertRaisesRegex(bridge.PromptTooLarge, 'over the UvA model window'):
+                    bridge.completion(request)
+            upstream.assert_not_called()
+
+    def test_repair_does_not_send_an_oversized_prompt(self):
+        payload = {'messages': bridge.ui_messages([{'role': 'user', 'content': 'hi'}]), 'model': 'm'}
+        events = [{'type': 'text-delta', 'delta': 'invalid'}]
+        with patch.object(bridge, 'MODEL_WINDOW_TOKENS', 100), \
+                patch.object(bridge, 'upstream', return_value=events) as upstream:
+            with self.assertRaises(bridge.PromptTooLarge):
+                bridge.prompt_response(payload)
+        upstream.assert_called_once()
 
     def test_no_tools_uses_plain_text_without_an_envelope(self):
         body = {'model': 'gpt-6.1-sol', 'messages': [

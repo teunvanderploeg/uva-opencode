@@ -1,4 +1,5 @@
 """Separate immutable packaged resources from private per-user login state."""
+import errno
 import os
 import sys
 from contextlib import contextmanager
@@ -19,20 +20,23 @@ else:
 BROWSERS = APP / 'browsers' if FROZEN else STATE / 'browsers'
 
 @contextmanager
-def file_lock(path):
+def file_lock(path, *, blocking=True):
     with path.open('a+b') as handle:
-        if os.name == 'nt':
-            import msvcrt
-            if path.stat().st_size == 0:
-                handle.write(b'0'); handle.flush()
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(handle, fcntl.LOCK_EX)
         try:
-            yield
-        finally:
             if os.name == 'nt':
+                import msvcrt
+                if path.stat().st_size == 0:
+                    handle.write(b'0')
+                    handle.flush()
                 handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+                msvcrt.locking(handle.fileno(), mode, 1)
+            else:
+                import fcntl
+                flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+                fcntl.flock(handle, flags)
+        except OSError as error:
+            if not blocking and error.errno in (errno.EACCES, errno.EAGAIN):
+                raise RuntimeError('Another bridge is using the mounted browser profile.') from None
+            raise
+        yield

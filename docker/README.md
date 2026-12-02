@@ -15,39 +15,52 @@ docker build -t uva-bridge docker/
 
 ## 1. Log in once (needs a screen)
 
-The UvA login is a visible browser window with MFA. Run the VNC mode for that one step.
-The login ports are bound to the host loopback only; on a remote host, forward them over
-SSH first:
+The UvA login is a visible browser window with MFA. The published ports listen on
+the Docker host's loopback interface. For a remote Docker host, open this tunnel
+from your workstation in a separate terminal.
 
 ```sh
-ssh -L 6080:localhost:6080 -L 8765:localhost:8765 user@host
+ssh -N -L 127.0.0.1:6080:127.0.0.1:6080 -L 127.0.0.1:8765:127.0.0.1:8765 user@host
 ```
 
+Run the Docker and health check commands on the Docker host. Generate the bridge
+key on first setup and keep it for the client and future logins. Use an eight-character
+VNC password and enter it when noVNC prompts.
+
 ```sh
-docker run --rm -it -p 127.0.0.1:6080:6080 -p 127.0.0.1:8765:8765 \
-  -e UVA_BRIDGE_KEY="$(openssl rand -hex 32)" \
-  -e UVA_VNC=1 -e VNC_PASSWORD='choose-8-chars' \
+export UVA_BRIDGE_KEY="$(openssl rand -hex 32)"
+export VNC_PASSWORD="$(openssl rand -hex 4)"
+printf '%s\n' "$VNC_PASSWORD"
+docker run --rm -d --name uva-bridge-login --stop-timeout 150 \
+  -p 127.0.0.1:6080:6080 -p 127.0.0.1:8765:8765 \
+  -e UVA_BRIDGE_KEY -e UVA_VNC=1 -e VNC_PASSWORD \
   -v uva-profile:/data \
   uva-bridge
 ```
 
-Open http://localhost:6080/vnc.html, connect with the VNC password, sign in to
-`aichat.uva.nl`, and complete MFA. Wait until the browser has finished the login and
-switched to headless: `GET /health` with the `UVA_BRIDGE_KEY` returns `"ready": true`.
-The startup log line appears before that, so do not use it as the stop signal. Then stop
-the container; the profile stays in the `uva-profile` volume.
+Open http://127.0.0.1:6080/vnc.html, connect with the VNC password, sign in to
+`aichat.uva.nl`, and complete MFA. Check the bridge after signing in.
+
+```sh
+curl -fsS -H "Authorization: Bearer $UVA_BRIDGE_KEY" http://127.0.0.1:8765/health
+```
+
+Once it returns `"ready": true`, run `docker stop uva-bridge-login`. The bridge
+has confirmed the login in headless Chromium and will close it before releasing
+the profile volume.
 
 ## 2. Run headless
 
 ```sh
-docker run -d --name uva-bridge -p 127.0.0.1:8765:8765 \
-  -e UVA_BRIDGE_KEY="same-key-as-step-1" \
+docker run -d --name uva-bridge --stop-timeout 150 -p 127.0.0.1:8765:8765 \
+  -e UVA_BRIDGE_KEY \
   -v uva-profile:/data \
   uva-bridge
 ```
 
-Without `UVA_VNC=1` the container starts no display. It needs the logged-in profile in
-`/data`. If UvA expires the session, run step 1 again.
+If UvA expires the session, stop `uva-bridge`, repeat step 1 with the same bridge
+key, and run `docker start uva-bridge`. The stop timeout gives Chromium time to
+finish an in-flight browser request and close the profile.
 
 ## 3. Point OpenCode or T3 at it
 
@@ -87,9 +100,9 @@ looping:
   description`, not the full JSON schema (the schemas for a ~78-tool client were ~52k
   tokens, over the 32k window). Only a core set (`UVA_CORE_TOOLS`) is listed when the
   client offers one; validation still accepts every tool the client sent.
-- **Client instructions are kept, budgeted.** The client's system/developer text (for
-  example which files may be sent to the provider) is sent alongside the transport prompt,
-  capped to `UVA_MAX_INSTRUCTIONS_CHARS` with the head and tail kept.
+- **Client instructions stay intact.** The bridge sends the system and developer text
+  with the transport prompt. It returns a context-length error if the assembled prompt
+  exceeds the estimated model window or the instructions exceed a configured limit.
 - **Conversation and tool results are capped.** The bridge keeps the task plus the newest
   turns, and trims each tool result to its head and tail with a marker naming the omitted
   count, so command output does not crowd out the reply.
@@ -108,13 +121,13 @@ Tools run in the client, never in the bridge. A request without tools is plain t
 | `UVA_BRIDGE_KEY` | required | Bearer token. Every request must send it. |
 | `UVA_VNC` | unset | `1` starts the virtual screen and noVNC for login. |
 | `VNC_PASSWORD` | required with `UVA_VNC=1` | VNC password. Only the first 8 characters count (classic VNC auth). |
-| `UVA_BIND` | `127.0.0.1` | Interface the bridge listens on. |
+| `UVA_BIND` | `0.0.0.0` in the image | Interface the bridge listens on inside the container. |
 | `UVA_ALLOWED_HOSTS` | `127.0.0.1:8765,localhost:8765` | Host headers the bridge accepts. |
 | `UVA_STATE_DIR` | `/data` in the image | Browser profile location. Mount a volume here. |
 | `UVA_CHROME_SANDBOX` | `0` in the image | Chromium sandbox off, because the non-root container lacks user namespaces. |
 | `UVA_MAX_CONVERSATION_TOKENS` | `16000` | Prompt mode keeps at most this much of the conversation; `0` disables the cap. |
 | `UVA_MAX_TOOL_RESULT_CHARS` | `8000` | Each tool result is trimmed to its head and tail; `0` disables the cap. |
-| `UVA_MAX_INSTRUCTIONS_CHARS` | `24000` | Prompt mode keeps the client's system/developer text up to this many characters; `0` disables the cap. |
+| `UVA_MAX_INSTRUCTIONS_CHARS` | `0` | Optional limit on system/developer characters in prompt mode. Requests above it fail before reaching UvA. |
 | `UVA_MODEL_WINDOW_TOKENS` | `32000` | A prompt estimated over this fails with a clear error instead of being truncated upstream. |
 | `UVA_UPSTREAM_ATTEMPTS` | `2` | Total attempts for a transient bare UvA error (`1` disables the retry). |
 | `UVA_UPSTREAM_RETRY_SECONDS` | `5` | Pause before the one retry above. |
@@ -126,8 +139,3 @@ Tools run in the client, never in the bridge. A request without tools is plain t
 ```sh
 cd docker && python3 -m unittest test_transport test_bridge
 ```
-
-## Not verified here
-
-No Docker in the sandbox that wrote this. The image build, Chromium inside the container,
-the noVNC login and a full OpenCode tool loop are unverified.

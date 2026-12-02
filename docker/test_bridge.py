@@ -1,10 +1,13 @@
 import io
 import json
+import pathlib
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
 import bridge
 import browser_session
+from runtime_paths import file_lock
 
 
 class LocalAccess(unittest.TestCase):
@@ -233,6 +236,36 @@ class Supervision(unittest.TestCase):
                     patch.object(browser_session, 'RETRY_SECONDS', 60):
                 session.supervise()
             self.assertLess(time.monotonic() - started, 5)
+
+
+class BrowserQueue(unittest.TestCase):
+    def setUp(self):
+        self.session = browser_session.BrowserSession(pathlib.Path('unused-profile'))
+        self.session.state = 'ready'
+
+    def test_timed_out_job_cannot_be_claimed(self):
+        with self.assertRaisesRegex(TimeoutError, 'browser request timed out'):
+            self.session._submit({}, 'generic', timeout=0)
+        future, _, _, _ = self.session.jobs.get_nowait()
+        self.assertFalse(future.set_running_or_notify_cancel())
+
+    def test_full_queue_rejects_new_requests(self):
+        for _ in range(self.session.jobs.maxsize):
+            self.session.jobs.put_nowait(object())
+        with self.assertRaisesRegex(browser_session.BrowserBusy, 'queue is full'):
+            self.session.request({})
+
+
+class SharedProfileLock(unittest.TestCase):
+    def test_second_owner_fails_until_first_releases_the_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = pathlib.Path(tmp) / 'browser.lock'
+            with file_lock(lock_path, blocking=False):
+                with self.assertRaisesRegex(RuntimeError, 'Another bridge is using'):
+                    with file_lock(lock_path, blocking=False):
+                        self.fail('A second bridge acquired the profile')
+            with file_lock(lock_path, blocking=False):
+                self.assertTrue(lock_path.exists())
 
 
 class UvaErrorDetail(unittest.TestCase):

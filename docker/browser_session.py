@@ -27,12 +27,10 @@ FETCH = """async ({endpoint, payload}) => {
      const body = (await response.text()).slice(0, 400);
      return {status:response.status, events:[{type:'error', code:response.status, message:body}]};
    }
-    const events = [];
-    // Keep the error fields: UvA reports a refusal or backend failure as an error
-    // event, and dropping its message leaves only "UvA returned an error event".
-    // usage/totalUsage carry the provider's token counts when present.
-    const allowed = ['type','delta','toolCallId','toolName','input','finishReason',
-      'message','error','code','detail','status','usage','totalUsage'];
+   const events = [];
+   // Keep UvA's error details and token counts when present.
+   const allowed = ['type','delta','toolCallId','toolName','input','finishReason',
+     'message','error','code','detail','status','usage','totalUsage'];
    for (const line of (await response.text()).split('\\n')) {
      if (!line.startsWith('data:') || line.slice(5).trim() === '[DONE]') continue;
      const event = JSON.parse(line.slice(5));
@@ -44,7 +42,9 @@ FETCH = """async ({endpoint, payload}) => {
 
 AUTH = """async () => {
  try {
-   const r = await fetch('/api/v1/auth/get-session', {credentials:'same-origin'});
+   const r = await fetch('/api/v1/auth/get-session', {
+     credentials:'same-origin', signal:AbortSignal.timeout(10000)
+   });
    if (!r.ok) return false;
    const data = await r.json();
    return Boolean(data && data.user && data.session);
@@ -69,9 +69,9 @@ def chromium_alive(pid):
 
 def clear_stale_profile_locks(profile):
     # Chromium's SingletonLock is "<hostname>-<pid>". A replaced container leaves one
-    # behind with its old hostname, and Chromium then refuses the profile. One bridge
-    # per profile is assumed: a lock from this host whose Chromium is still running
-    # means another bridge is using it here.
+    # behind with its old hostname, and Chromium then refuses the profile. The bridge
+    # holds the volume lock before calling this. A live local Chromium may still be
+    # using the profile if started outside the bridge.
     lock = profile / 'SingletonLock'
     if lock.is_symlink():
         host, _, pid = os.readlink(lock).rpartition('-')
@@ -84,7 +84,15 @@ def clear_stale_profile_locks(profile):
 def http_error(result):
     # Keep the status and the start of UvA's body: a bare status is not diagnosable.
     detail = (result.get('events') or [{}])[0].get('message', '')
-    return ValueError('UvA returned HTTP %d: %s' % (result['status'], detail[:400]))
+    return UpstreamError('UvA returned HTTP %d: %s' % (result['status'], detail[:400]))
+
+
+class UpstreamError(ValueError):
+    """A provider error whose details belong in the client response."""
+
+
+class BrowserBusy(ValueError):
+    """The browser queue cannot accept another request."""
 
 
 class BrowserSession:
@@ -92,86 +100,42 @@ class BrowserSession:
         self.profile = profile
         self.state = 'starting'
         self.error = None
-        self.jobs = queue.Queue()
+        self.jobs = queue.Queue(maxsize=4)
         self.stop_event = threading.Event()
-        self._lock_handle = None
         self.thread = threading.Thread(target=self.supervise, name='uva-browser', daemon=True)
 
     def start(self):
         self.profile.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.profile.chmod(0o700)
-        self._lock_handle = self._acquire_profile_lock()
-        try:
-            clear_stale_profile_locks(self.profile)
-            self.thread.start()
-        except Exception:
-            self._release_profile_lock()
-            raise
-
-    def _acquire_profile_lock(self):
-        # One browser owns the profile volume. Hold an exclusive lock on it for the
-        # browser's whole lifetime, so a second container that shares the mount cannot
-        # clean (and then open) the first container's live Chromium profile.
-        lock_path = self.profile.parent / 'browser.lock'
-        handle = lock_path.open('a+b')
-        try:
-            if os.name == 'nt':
-                import msvcrt
-                if lock_path.stat().st_size == 0:
-                    handle.write(b'0'); handle.flush()
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        except Exception:
-            handle.close()
-            raise
-        return handle
-
-    def _release_profile_lock(self):
-        handle = self._lock_handle
-        self._lock_handle = None
-        if handle is None:
-            return
-        try:
-            if os.name == 'nt':
-                import msvcrt
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        finally:
-            handle.close()
+        clear_stale_profile_locks(self.profile)
+        self.thread.start()
 
     def status(self):
         return {'ready': self.state == 'ready', 'browser_state': self.state, 'browser_error': self.error}
 
     def request(self, payload, endpoint='generic'):
-        if self.state != 'ready':
-            raise ValueError('UvA login is required. Complete the login window, then retry.')
-        future = Future()
-        self.jobs.put((future, payload, endpoint))
-        try:
-            return future.result(timeout=145)
-        except BaseException:
-            # The caller gave up: cancel the job so the worker skips it instead of
-            # sending it upstream after the client is gone.
-            future.cancel()
-            raise
+        return self._submit(payload, endpoint, timeout=145)
 
     def screenshot(self):
         # The logged-in browser is headless, so this is the only way to see its page.
+        return self._submit(None, 'screenshot', timeout=30)
+
+    def _submit(self, payload, endpoint, timeout):
+        if self.stop_event.is_set():
+            raise BrowserBusy('The browser is stopping. Retry after it restarts.')
         if self.state != 'ready':
             raise ValueError('UvA login is required. Complete the login window, then retry.')
         future = Future()
-        self.jobs.put((future, {'__screenshot__': True}, 'screenshot'))
+        deadline = time.monotonic() + timeout
         try:
-            return future.result(timeout=30)
-        except BaseException:
+            self.jobs.put_nowait((future, payload, endpoint, deadline))
+        except queue.Full:
+            raise BrowserBusy('The browser queue is full. Retry shortly.') from None
+        try:
+            return future.result(timeout=max(0, deadline - time.monotonic()))
+        except TimeoutError:
             future.cancel()
-            raise
+            raise TimeoutError('The browser request timed out.') from None
 
     def supervise(self):
         # An error used to end the browser for good, leaving no login window. Start it again instead,
@@ -186,8 +150,7 @@ class BrowserSession:
 
     def close(self):
         self.stop_event.set()
-        self.thread.join(timeout=5)
-        self._release_profile_lock()
+        self.thread.join()
 
     def run(self):
         context = None
@@ -216,6 +179,9 @@ class BrowserSession:
                     context, page = open_context(True)
                     if not logged_in(page):
                         context.close()
+                        context = None
+                        if self.stop_event.is_set():
+                            break
                         context, page = open_context(False)
                         self.state = 'login_required'
                         self.error = None
@@ -240,12 +206,18 @@ class BrowserSession:
                     last_check = time.monotonic()
                     while not self.stop_event.is_set():
                         try:
-                            future, payload, endpoint = self.jobs.get(timeout=0.5)
+                            future, payload, endpoint, deadline = self.jobs.get(timeout=0.5)
                         except queue.Empty:
                             continue
                         if not future.set_running_or_notify_cancel():
                             continue
-                        if isinstance(payload, dict) and payload.get('__screenshot__'):
+                        if self.stop_event.is_set():
+                            future.set_exception(BrowserBusy('The browser is stopping. Retry after it restarts.'))
+                            break
+                        if time.monotonic() >= deadline:
+                            future.set_exception(TimeoutError())
+                            continue
+                        if endpoint == 'screenshot':
                             try:
                                 future.set_result(page.screenshot(type='png'))
                             except Exception as error:
@@ -258,6 +230,10 @@ class BrowserSession:
                                     future.set_exception(ValueError('UvA session expired. Complete the new login window, then retry.'))
                                     break
                                 last_check = time.monotonic()
+                                if time.monotonic() >= deadline:
+                                    raise TimeoutError()
+                                if self.stop_event.is_set():
+                                    raise BrowserBusy('The browser is stopping. Retry after it restarts.')
                             result = page.evaluate(FETCH, {'endpoint': endpoint, 'payload': payload})
                             if result['status'] in (401, 403):
                                 self.state = 'login_required'
@@ -268,7 +244,7 @@ class BrowserSession:
                             future.set_result(result['events'])
                         except Exception as error:
                             if not future.done():
-                                future.set_exception(error if isinstance(error, ValueError)
+                                future.set_exception(error if isinstance(error, (ValueError, TimeoutError))
                                                      else ValueError('UvA browser request failed. Check login and network.'))
                     context.close()
                     context = None
@@ -291,6 +267,6 @@ class BrowserSession:
             if self.state != 'error':
                 self.state = 'stopped'
             while not self.jobs.empty():
-                future, _, _ = self.jobs.get_nowait()
+                future, _, _, _ = self.jobs.get_nowait()
                 if not future.done():
                     future.set_exception(ValueError('The browser helper stopped.'))
